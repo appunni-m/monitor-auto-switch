@@ -115,7 +115,7 @@ mv "$TMP_DIR/monitor-switch" "$BIN_PATH"
 echo "installed $BIN_PATH"
 
 if [ -z "$WATCH_SOURCE" ]; then
-    echo "Run: $BIN_PATH hdmi1"
+    echo "Run: $BIN_PATH"
     exit 0
 fi
 

@@ -1,6 +1,6 @@
 [package]
 name = "monitor-switch"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 rust-version = "1.82"
 description = "Switch external monitor inputs over DDC/CI on Linux and Apple Silicon macOS"
