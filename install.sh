@@ -5,16 +5,80 @@ WATCH_SOURCE=
 if [ "${1-}" = "--watch" ]; then
     WATCH_SOURCE=${2-}
     if [ "$#" -ne 2 ]; then
-        echo "usage: install.sh [--watch hdmi1|hdmi2|usb-c]" >&2
+        echo "usage: install.sh [--watch 'all=input|index=input,...']" >&2
         exit 2
     fi
+
+    is_supported_input() {
+        case "$1" in
+            hdmi1|hdmi2|usb-c) return 0 ;;
+            *) return 1 ;;
+        esac
+    }
+
     case "$WATCH_SOURCE" in
-        hdmi1|hdmi2|usb-c) ;;
-        *) echo "unsupported watcher input: $WATCH_SOURCE" >&2; exit 2 ;;
+        ""|,*|*,|*,,*)
+            echo "invalid watcher mapping: $WATCH_SOURCE" >&2
+            exit 2
+            ;;
     esac
+
+    REMAINING_SOURCES=$WATCH_SOURCE
+    case "$WATCH_SOURCE" in
+        *=*) ;;
+        *)
+            echo "specify each display, or use all=input to intentionally target every display" >&2
+            exit 2
+            ;;
+    esac
+    SEEN_INDEXES=,
+    while [ -n "$REMAINING_SOURCES" ]; do
+        case "$REMAINING_SOURCES" in
+            *,*) WATCH_SOURCE_ITEM=${REMAINING_SOURCES%%,*}; REMAINING_SOURCES=${REMAINING_SOURCES#*,} ;;
+            *) WATCH_SOURCE_ITEM=$REMAINING_SOURCES; REMAINING_SOURCES= ;;
+        esac
+        case "$WATCH_SOURCE_ITEM" in
+            *=*=*|=*|*=)
+                echo "invalid display assignment: $WATCH_SOURCE_ITEM" >&2
+                exit 2
+                ;;
+        esac
+        WATCH_INDEX=${WATCH_SOURCE_ITEM%%=*}
+        WATCH_INPUT=${WATCH_SOURCE_ITEM#*=}
+        case "$WATCH_INDEX" in
+            all)
+                if [ "$WATCH_SOURCE" != "$WATCH_SOURCE_ITEM" ]; then
+                    echo "all=input must be the only assignment" >&2
+                    exit 2
+                fi
+                ;;
+            ""|0*|*[!0-9]*)
+                echo "display indexes must be positive integers: $WATCH_INDEX" >&2
+                exit 2
+                ;;
+        esac
+        if [ "$WATCH_INDEX" != all ]; then
+            case "$SEEN_INDEXES" in
+                *,"$WATCH_INDEX",*)
+                    echo "display index selected more than once: $WATCH_INDEX" >&2
+                    exit 2
+                    ;;
+            esac
+            SEEN_INDEXES=$SEEN_INDEXES$WATCH_INDEX,
+        fi
+        if ! is_supported_input "$WATCH_INPUT"; then
+            echo "unsupported watcher input: $WATCH_INPUT" >&2
+            exit 2
+        fi
+    done
 elif [ "$#" -ne 0 ]; then
-    echo "usage: install.sh [--watch hdmi1|hdmi2|usb-c]" >&2
+    echo "usage: install.sh [--watch 'all=input|index=input,...']" >&2
     exit 2
+fi
+
+if [ "${MONITOR_SWITCH_VALIDATE_ONLY:-0}" = "1" ]; then
+    echo "watch mapping is valid"
+    exit 0
 fi
 
 OS=$(uname -s)

@@ -1,16 +1,36 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use std::{env, error::Error, io, process};
+use std::{
+    env,
+    error::Error,
+    io::{self, BufRead, Write},
+    process,
+};
 
 const INPUT_SOURCE_VCP: u8 = 0x60;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct InputSource {
     code: u8,
     name: &'static str,
 }
 
 impl InputSource {
+    const OPTIONS: [Self; 3] = [
+        Self {
+            code: 0x1b,
+            name: "USB-C",
+        },
+        Self {
+            code: 0x11,
+            name: "HDMI 1",
+        },
+        Self {
+            code: 0x12,
+            name: "HDMI 2",
+        },
+    ];
+
     fn parse(value: &str) -> Result<Self, String> {
         match value.to_ascii_lowercase().as_str() {
             "hdmi1" => Ok(Self {
@@ -30,6 +50,21 @@ impl InputSource {
             )),
         }
     }
+
+    fn cli_name(self) -> &'static str {
+        match self.code {
+            0x11 => "hdmi1",
+            0x12 => "hdmi2",
+            _ => "usb-c",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DisplayAssignment {
+    // None means the user intentionally chose one source for every display.
+    display_index: Option<usize>,
+    source: InputSource,
 }
 
 fn main() {
@@ -40,95 +75,1489 @@ fn main() {
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
-    let mut args = env::args().skip(1);
-    let Some(source_arg) = args.next() else {
-        print_usage();
-        return Ok(());
-    };
-
-    if source_arg == "--help" || source_arg == "-h" {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() {
+        return run_interactive().map_err(Into::into);
+    }
+    if args[0] == "--help" || args[0] == "-h" {
         print_usage();
         return Ok(());
     }
-
-    let (watch, input_arg) = if source_arg == "watch" {
-        (true, args.next())
-    } else {
-        (false, Some(source_arg))
-    };
-    let Some(input_arg) = input_arg else {
-        print_usage();
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "missing input source").into());
-    };
-    if args.next().is_some() {
-        print_usage();
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "too many arguments").into());
-    }
-
-    let source = InputSource::parse(&input_arg)
-        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
-
-    #[cfg(target_os = "linux")]
-    let count = if watch {
-        platform::watch_bolt_receiver(source.code)?
-    } else {
-        platform::switch_all(source.code)?
-    };
-
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    let count = if watch {
-        platform::watch_bolt_receiver(source.code)?
-    } else {
-        platform::switch_all(source.code)?
-    };
-
-    #[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
-    return Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "this macOS build supports Apple Silicon only",
-    )
-    .into());
-
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    return Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "supported platforms are Ubuntu/Linux and Apple Silicon macOS",
-    )
-    .into());
-
-    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
-    {
-        if watch {
-            println!(
-                "Watching for the Logitech Bolt receiver; each attach selects {} on the external displays.",
-                source.name
-            );
-        } else {
-            println!(
-                "Sent VCP 0x{INPUT_SOURCE_VCP:02x} value 0x{:02x} ({}) to {count} display endpoint(s).",
-                source.code, source.name
-            );
-            println!("A monitor may ignore the command if DDC/CI is disabled or the input value is unsupported.");
+    let mut actions = CliActions::new()?;
+    match args[0].as_str() {
+        "switch" if args.len() == 2 => {
+            let assignments = parse_assignments(&args[1])?;
+            println!("{}", actions.switch(&assignments)?);
         }
+        "watch" if args.len() == 2 || args.len() == 3 => {
+            let assignments = parse_assignments(&args[1])?;
+            let dry_run = args.get(2).is_some_and(|value| value == "--dry-run");
+            if args.len() == 3 && !dry_run {
+                return Err(invalid_args().into());
+            }
+            actions.watch(&assignments, dry_run)?;
+        }
+        "startup" if args.len() == 2 && args[1] == "stop" => {
+            println!("{}", actions.stop()?);
+        }
+        "startup" if args.len() == 2 && args[1] == "deregister" => {
+            println!("{}", actions.deregister()?);
+        }
+        "startup" if args.len() == 2 && args[1] == "status" => {
+            println!("{}", actions.status()?);
+        }
+        "startup" if args.len() == 3 && args[1] == "register" => {
+            let assignments = parse_assignments(&args[2])?;
+            println!("{}", actions.register(&assignments)?);
+        }
+        "uninstall" if args.len() == 1 || (args.len() == 2 && args[1] == "--yes") => {
+            let approved = args.get(1).is_some_and(|arg| arg == "--yes")
+                || confirm_uninstall(&mut io::stdin().lock(), &mut io::stdout().lock())?;
+            if approved {
+                println!("{}", actions.uninstall()?);
+            } else {
+                println!("Uninstall cancelled.");
+            }
+        }
+        _ if args.len() == 1 => {
+            let assignments = parse_assignments(&args[0])?;
+            println!("{}", actions.switch(&assignments)?);
+        }
+        _ => return Err(invalid_args().into()),
     }
-
     Ok(())
 }
 
 fn print_usage() {
-    eprintln!(
+    println!(
         "Usage:\n\
-         monitor-switch <hdmi1|hdmi2|usb-c>\n\
-         monitor-switch watch <hdmi1|hdmi2|usb-c>\n\
-         The watch mode listens for the Logitech Bolt receiver (046d:c548)."
+         monitor-switch                         open the interactive menu\n\
+         monitor-switch switch <all=input|index=input,...>\n\
+         monitor-switch watch <all=input|index=input,...> [--dry-run]\n\
+         monitor-switch startup register <all=input|index=input,...>\n\
+         monitor-switch startup stop|deregister|status\n\
+         monitor-switch uninstall [--yes]\n\
+         The watcher listens only for Logitech Bolt USB receiver 046d:c548."
     );
+}
+
+fn invalid_args() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "invalid arguments; run monitor-switch --help",
+    )
+}
+
+fn parse_source(value: &str) -> io::Result<InputSource> {
+    InputSource::parse(value)
+        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))
+}
+
+fn parse_assignments(value: &str) -> io::Result<Vec<DisplayAssignment>> {
+    let mut assignments = Vec::new();
+    let mut broadcast = false;
+    for part in value.split(',') {
+        let (target, source) = part.split_once('=').ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "choose a display with index=input, or explicitly use all=input",
+            )
+        })?;
+        let display_index = if target.eq_ignore_ascii_case("all") {
+            if broadcast || !assignments.is_empty() || value.contains(',') {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "all=input must be the only assignment",
+                ));
+            }
+            broadcast = true;
+            None
+        } else {
+            let index = target.parse::<usize>().map_err(|_| invalid_args())?;
+            if index == 0
+                || assignments
+                    .iter()
+                    .any(|item: &DisplayAssignment| item.display_index == Some(index))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "display indexes must be positive and unique",
+                ));
+            }
+            Some(index)
+        };
+        assignments.push(DisplayAssignment {
+            display_index,
+            source: parse_source(source)?,
+        });
+    }
+    if assignments.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "provide at least one display assignment",
+        ));
+    }
+    Ok(assignments)
+}
+
+fn assignment_cli_map(assignments: &[DisplayAssignment]) -> String {
+    assignments
+        .iter()
+        .map(|assignment| {
+            format!(
+                "{}={}",
+                assignment
+                    .display_index
+                    .map_or_else(|| "all".to_owned(), |index| index.to_string()),
+                assignment.source.cli_name()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+trait MenuActions {
+    fn displays(&mut self) -> io::Result<Vec<String>>;
+    fn switch(&mut self, assignments: &[DisplayAssignment]) -> io::Result<String>;
+    fn watch(&mut self, assignments: &[DisplayAssignment], dry_run: bool) -> io::Result<String>;
+    fn register(&mut self, assignments: &[DisplayAssignment]) -> io::Result<String>;
+    fn stop(&mut self) -> io::Result<String>;
+    fn deregister(&mut self) -> io::Result<String>;
+    fn status(&mut self) -> io::Result<String>;
+    fn uninstall(&mut self) -> io::Result<String>;
+}
+
+fn run_interactive() -> io::Result<()> {
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    let mut actions = CliActions::new()?;
+    run_menu(&mut input, &mut output, &mut actions)
+}
+
+fn run_menu<R: BufRead, W: Write, A: MenuActions>(
+    input: &mut R,
+    output: &mut W,
+    actions: &mut A,
+) -> io::Result<()> {
+    loop {
+        writeln!(output, "\nMonitor Switch")?;
+        writeln!(output, "1) Choose displays and switch them now")?;
+        writeln!(
+            output,
+            "2) Choose displays and watch the Logitech Bolt USB switch"
+        )?;
+        writeln!(output, "3) Register selected displays to switch at login")?;
+        writeln!(output, "4) Stop watcher (keep startup registration)")?;
+        writeln!(output, "5) Deregister startup watcher")?;
+        writeln!(output, "6) Startup status")?;
+        writeln!(output, "7) Uninstall completely")?;
+        writeln!(output, "q) Quit")?;
+        write!(output, "Choose an action: ")?;
+        output.flush()?;
+        let Some(choice) = read_choice(input)? else {
+            return Ok(());
+        };
+        match choice.as_str() {
+            "1" => {
+                if let Some(assignments) = choose_mapping(input, output, actions)? {
+                    show_action_result(output, actions.switch(&assignments))?;
+                }
+            }
+            "2" => {
+                if choose_trigger(input, output)? {
+                    if let Some(assignments) = choose_mapping(input, output, actions)? {
+                        writeln!(
+                            output,
+                            "Waiting for Logitech Bolt receiver USB attach; press Ctrl-C to stop."
+                        )?;
+                        show_action_result(output, actions.watch(&assignments, false))?;
+                    }
+                }
+            }
+            "3" => {
+                if choose_trigger(input, output)? {
+                    if let Some(assignments) = choose_mapping(input, output, actions)? {
+                        show_action_result(output, actions.register(&assignments))?;
+                    }
+                }
+            }
+            "4" => show_action_result(output, actions.stop())?,
+            "5" => show_action_result(output, actions.deregister())?,
+            "6" => show_action_result(output, actions.status())?,
+            "7" => {
+                if confirm_uninstall(input, output)? {
+                    show_action_result(output, actions.uninstall())?;
+                    return Ok(());
+                }
+                writeln!(output, "Uninstall cancelled.")?;
+            }
+            "q" | "Q" => return Ok(()),
+            _ => writeln!(output, "Choose one of the listed options.")?,
+        }
+    }
+}
+
+fn choose_trigger<R: BufRead, W: Write>(input: &mut R, output: &mut W) -> io::Result<bool> {
+    loop {
+        writeln!(output, "USB trigger:")?;
+        writeln!(output, "1) Logitech Bolt receiver (USB ID 046d:c548)")?;
+        writeln!(output, "q) Back")?;
+        write!(output, "Choose a trigger: ")?;
+        output.flush()?;
+        match read_choice(input)?.as_deref() {
+            Some("1") => return Ok(true),
+            Some("q" | "Q") | None => return Ok(false),
+            _ => writeln!(output, "Choose 1 or q.")?,
+        }
+    }
+}
+
+fn choose_mapping<R: BufRead, W: Write, A: MenuActions>(
+    input: &mut R,
+    output: &mut W,
+    actions: &mut A,
+) -> io::Result<Option<Vec<DisplayAssignment>>> {
+    let displays = actions.displays()?;
+    if displays.is_empty() {
+        writeln!(
+            output,
+            "No connected external displays are available to configure."
+        )?;
+        return Ok(None);
+    }
+    writeln!(output, "Connected external displays:")?;
+    for (index, display) in displays.iter().enumerate() {
+        writeln!(output, "{}) {display}", index + 1)?;
+    }
+    let selected = loop {
+        write!(
+            output,
+            "Choose display numbers to change (comma-separated, or 'a' for all; q to go back): "
+        )?;
+        output.flush()?;
+        match read_choice(input)? {
+            Some(answer) if answer.eq_ignore_ascii_case("q") => return Ok(None),
+            Some(answer) => match parse_display_selection(&answer, displays.len()) {
+                Ok(selected) => break selected,
+                Err(message) => writeln!(output, "{message}")?,
+            },
+            None => return Ok(None),
+        }
+    };
+    let mut mapping = Vec::with_capacity(selected.len());
+    for index in selected {
+        writeln!(output, "External display {index}: {}", displays[index - 1])?;
+        let Some(source) = choose_source(input, output)? else {
+            return Ok(None);
+        };
+        mapping.push(DisplayAssignment {
+            display_index: Some(index),
+            source,
+        });
+    }
+    Ok(Some(mapping))
+}
+
+fn parse_display_selection(answer: &str, display_count: usize) -> Result<Vec<usize>, String> {
+    if answer.eq_ignore_ascii_case("a") {
+        return Ok((1..=display_count).collect());
+    }
+    let mut selected = Vec::new();
+    for part in answer.split(',') {
+        let index = part
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| "Enter display numbers separated by commas, or 'a'.".to_owned())?;
+        if index == 0 || index > display_count {
+            return Err(format!(
+                "Display number must be between 1 and {display_count}."
+            ));
+        }
+        if selected.contains(&index) {
+            return Err(format!("Display {index} was selected more than once."));
+        }
+        selected.push(index);
+    }
+    if selected.is_empty() {
+        return Err("Select at least one display.".to_owned());
+    }
+    Ok(selected)
+}
+
+fn choose_source<R: BufRead, W: Write>(
+    input: &mut R,
+    output: &mut W,
+) -> io::Result<Option<InputSource>> {
+    loop {
+        writeln!(output, "Input to select on this display:")?;
+        for (index, source) in InputSource::OPTIONS.iter().enumerate() {
+            writeln!(output, "{}) {}", index + 1, source.name)?;
+        }
+        writeln!(output, "q) Back")?;
+        write!(output, "Choose an input: ")?;
+        output.flush()?;
+        match read_choice(input)?.as_deref() {
+            Some("1") => return Ok(Some(InputSource::OPTIONS[0])),
+            Some("2") => return Ok(Some(InputSource::OPTIONS[1])),
+            Some("3") => return Ok(Some(InputSource::OPTIONS[2])),
+            Some("q" | "Q") | None => return Ok(None),
+            _ => writeln!(output, "Choose 1, 2, 3, or q.")?,
+        }
+    }
+}
+
+fn confirm_uninstall<R: BufRead, W: Write>(input: &mut R, output: &mut W) -> io::Result<bool> {
+    write!(
+        output,
+        "Remove the startup watcher and this executable? Type 'yes' to confirm: "
+    )?;
+    output.flush()?;
+    Ok(read_choice(input)?.is_some_and(|answer| answer.eq_ignore_ascii_case("yes")))
+}
+
+fn read_choice<R: BufRead>(input: &mut R) -> io::Result<Option<String>> {
+    let mut line = String::new();
+    if input.read_line(&mut line)? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(line.trim().to_owned()))
+}
+
+fn show_action_result<W: Write>(output: &mut W, result: io::Result<String>) -> io::Result<()> {
+    match result {
+        Ok(message) => writeln!(output, "{message}"),
+        Err(error) => writeln!(output, "error: {error}"),
+    }
+}
+
+struct CliActions {
+    startup: startup::StartupManager<startup::ProcessRunner>,
+}
+
+impl CliActions {
+    fn new() -> io::Result<Self> {
+        Ok(Self {
+            startup: startup::default_manager()?,
+        })
+    }
+}
+
+impl MenuActions for CliActions {
+    fn displays(&mut self) -> io::Result<Vec<String>> {
+        list_platform_displays()
+    }
+
+    fn switch(&mut self, assignments: &[DisplayAssignment]) -> io::Result<String> {
+        let count = switch_platform(assignments)?;
+        let mapping = assignment_cli_map(assignments);
+        let human_mapping = assignments
+            .iter()
+            .map(|assignment| {
+                format!(
+                    "display {} → {}",
+                    assignment
+                        .display_index
+                        .map_or_else(|| "all".to_owned(), |index| index.to_string()),
+                    assignment.source.name
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        Ok(format!(
+            "Applied input mapping [{human_mapping}] to {count} external display endpoint(s) (mapping {mapping})."
+        ))
+    }
+
+    fn watch(&mut self, assignments: &[DisplayAssignment], dry_run: bool) -> io::Result<String> {
+        watch_platform(assignments, dry_run)?;
+        Ok("Watcher stopped.".to_owned())
+    }
+
+    fn register(&mut self, assignments: &[DisplayAssignment]) -> io::Result<String> {
+        self.startup.register(assignments)?;
+        Ok("Registered the Logitech Bolt watcher to start at login.".to_owned())
+    }
+
+    fn stop(&mut self) -> io::Result<String> {
+        self.startup.stop()?;
+        Ok("Stopped the watcher. Startup registration is still enabled; it will start at the next login.".to_owned())
+    }
+
+    fn deregister(&mut self) -> io::Result<String> {
+        self.startup.deregister()?;
+        Ok("Stopped and deregistered the login watcher.".to_owned())
+    }
+
+    fn status(&mut self) -> io::Result<String> {
+        self.startup.status()
+    }
+
+    fn uninstall(&mut self) -> io::Result<String> {
+        let executable = env::current_exe()?;
+        self.startup.uninstall(&executable)?;
+        Ok(format!(
+            "Removed startup registration and {}.",
+            executable.display()
+        ))
+    }
+}
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+fn switch_platform(assignments: &[DisplayAssignment]) -> io::Result<usize> {
+    platform::switch_all(assignments)
+}
+
+#[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+fn switch_platform(_: &[DisplayAssignment]) -> io::Result<usize> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "this macOS build supports Apple Silicon only",
+    ))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn switch_platform(_: &[DisplayAssignment]) -> io::Result<usize> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "supported platforms are Ubuntu/Linux and Apple Silicon macOS",
+    ))
+}
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+fn watch_platform(assignments: &[DisplayAssignment], dry_run: bool) -> io::Result<usize> {
+    platform::watch_bolt_receiver(assignments.to_vec(), dry_run)
+}
+
+#[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+fn watch_platform(_: &[DisplayAssignment], _: bool) -> io::Result<usize> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "this macOS build supports Apple Silicon only",
+    ))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn watch_platform(_: &[DisplayAssignment], _: bool) -> io::Result<usize> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "supported platforms are Ubuntu/Linux and Apple Silicon macOS",
+    ))
+}
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+fn list_platform_displays() -> io::Result<Vec<String>> {
+    platform::display_labels()
+}
+
+#[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+fn list_platform_displays() -> io::Result<Vec<String>> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "this macOS build supports Apple Silicon only",
+    ))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn list_platform_displays() -> io::Result<Vec<String>> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "supported platforms are Ubuntu/Linux and Apple Silicon macOS",
+    ))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_bolt_add_event(event: &[u8]) -> bool {
+    let fields = event
+        .split(|byte| *byte == 0)
+        .filter_map(|field| std::str::from_utf8(field).ok());
+    let mut action_add = false;
+    let mut subsystem_usb = false;
+    let mut device_type = false;
+    let mut product_match = false;
+    for field in fields {
+        action_add |= field == "ACTION=add";
+        subsystem_usb |= field == "SUBSYSTEM=usb";
+        device_type |= field == "DEVTYPE=usb_device";
+        if let Some(product) = field.strip_prefix("PRODUCT=") {
+            let mut ids = product.split('/');
+            product_match = ids.next().is_some_and(|id| id.eq_ignore_ascii_case("46d"))
+                && ids.next().is_some_and(|id| id.eq_ignore_ascii_case("c548"));
+        }
+    }
+    action_add && subsystem_usb && device_type && product_match
+}
+
+struct DisplayTarget<T> {
+    id: T,
+    index: usize,
+    external: bool,
+    connected: bool,
+}
+
+fn send_input_to_targets<T>(
+    targets: &[DisplayTarget<T>],
+    assignments: &[DisplayAssignment],
+    mut send: impl FnMut(&T, u8, u8) -> io::Result<()>,
+) -> io::Result<usize> {
+    if assignments.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "select at least one display to change",
+        ));
+    }
+    let selected = targets
+        .iter()
+        .filter(|target| target.external && target.connected)
+        .collect::<Vec<_>>();
+    if selected.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no connected external displays were available",
+        ));
+    }
+    let assigned = if assignments.len() == 1 && assignments[0].display_index.is_none() {
+        selected
+            .iter()
+            .map(|target| (*target, assignments[0].source))
+            .collect::<Vec<_>>()
+    } else {
+        let mut assigned: Vec<(&DisplayTarget<T>, InputSource)> =
+            Vec::with_capacity(assignments.len());
+        for assignment in assignments {
+            let Some(index) = assignment.display_index else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "a broadcast input cannot be combined with display-specific assignments",
+                ));
+            };
+            let Some(target) = selected.iter().find(|target| target.index == index) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("configured external display {index} is not connected; no displays were changed"),
+                ));
+            };
+            if assigned.iter().any(|(existing, _)| existing.index == index) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("external display {index} was selected more than once"),
+                ));
+            }
+            assigned.push((*target, assignment.source));
+        }
+        assigned
+    };
+    let mut considered = 0usize;
+    let mut sent = 0usize;
+    let mut failures = Vec::new();
+    for (target, source) in assigned {
+        considered += 1;
+        match send(&target.id, INPUT_SOURCE_VCP, source.code) {
+            Ok(()) => sent += 1,
+            Err(error) => failures.push(error.to_string()),
+        }
+    }
+    if considered == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no connected external displays were available",
+        ));
+    }
+    if !failures.is_empty() {
+        return Err(io::Error::other(format!(
+            "sent to {sent} of {considered} connected external display(s); {} write(s) failed: {}",
+            failures.len(),
+            failures.join("; ")
+        )));
+    }
+    Ok(sent)
+}
+
+mod startup {
+    use super::*;
+    use std::{
+        ffi::{OsStr, OsString},
+        fs,
+        path::{Path, PathBuf},
+        process::Command,
+    };
+
+    const SYSTEMD_UNIT: &str = "monitor-switch.service";
+    const LAUNCH_AGENT: &str = "com.appunni.monitor-switch";
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Platform {
+        #[allow(dead_code)]
+        Linux,
+        #[allow(dead_code)]
+        MacOs,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct CommandResult {
+        pub success: bool,
+        pub stdout: String,
+        pub stderr: String,
+    }
+
+    pub trait CommandRunner {
+        fn run(&mut self, program: &str, args: &[OsString]) -> io::Result<CommandResult>;
+    }
+
+    pub struct ProcessRunner;
+
+    impl CommandRunner for ProcessRunner {
+        fn run(&mut self, program: &str, args: &[OsString]) -> io::Result<CommandResult> {
+            let output = Command::new(program).args(args).output()?;
+            Ok(CommandResult {
+                success: output.status.success(),
+                stdout: String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            })
+        }
+    }
+
+    pub struct StartupManager<R: CommandRunner> {
+        platform: Platform,
+        config_path: PathBuf,
+        executable_path: PathBuf,
+        runner: R,
+    }
+
+    impl<R: CommandRunner> StartupManager<R> {
+        pub fn new(
+            platform: Platform,
+            config_path: PathBuf,
+            executable_path: PathBuf,
+            runner: R,
+        ) -> Self {
+            Self {
+                platform,
+                config_path,
+                executable_path,
+                runner,
+            }
+        }
+
+        pub fn register(&mut self, assignments: &[DisplayAssignment]) -> io::Result<()> {
+            let contents = match self.platform {
+                Platform::Linux => systemd_unit(&self.executable_path, assignments),
+                Platform::MacOs => launch_agent(&self.executable_path, assignments),
+            };
+            if let Some(parent) = self.config_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&self.config_path, contents)?;
+            match self.platform {
+                Platform::Linux => {
+                    self.checked("systemctl", &args(["--user", "daemon-reload"]))?;
+                    self.checked(
+                        "systemctl",
+                        &args(["--user", "enable", "--now", SYSTEMD_UNIT]),
+                    )?;
+                }
+                Platform::MacOs => {
+                    let target = self.gui_target()?;
+                    let _ = self.runner.run(
+                        "launchctl",
+                        &args_os([
+                            OsStr::new("bootout"),
+                            target.as_os_str(),
+                            self.config_path.as_os_str(),
+                        ]),
+                    );
+                    self.checked(
+                        "launchctl",
+                        &args_os([
+                            OsStr::new("bootstrap"),
+                            target.as_os_str(),
+                            self.config_path.as_os_str(),
+                        ]),
+                    )?;
+                }
+            }
+            Ok(())
+        }
+
+        pub fn stop(&mut self) -> io::Result<()> {
+            if !self.config_path.exists() {
+                return Ok(());
+            }
+            match self.platform {
+                Platform::Linux => {
+                    self.checked("systemctl", &args(["--user", "stop", SYSTEMD_UNIT]))?;
+                }
+                Platform::MacOs => {
+                    let target = self.gui_target()?;
+                    let result = self.runner.run(
+                        "launchctl",
+                        &args_os([
+                            OsStr::new("print"),
+                            OsStr::new(&format!("{}/{}", target.to_string_lossy(), LAUNCH_AGENT)),
+                        ]),
+                    )?;
+                    if result.success {
+                        self.checked(
+                            "launchctl",
+                            &args_os([
+                                OsStr::new("bootout"),
+                                target.as_os_str(),
+                                self.config_path.as_os_str(),
+                            ]),
+                        )?;
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        pub fn deregister(&mut self) -> io::Result<()> {
+            if !self.config_path.exists() {
+                return Ok(());
+            }
+            match self.platform {
+                Platform::Linux => {
+                    self.checked(
+                        "systemctl",
+                        &args(["--user", "disable", "--now", SYSTEMD_UNIT]),
+                    )?;
+                    fs::remove_file(&self.config_path)?;
+                    self.checked("systemctl", &args(["--user", "daemon-reload"]))?;
+                }
+                Platform::MacOs => {
+                    let target = self.gui_target()?;
+                    let result = self.runner.run(
+                        "launchctl",
+                        &args_os([
+                            OsStr::new("print"),
+                            OsStr::new(&format!("{}/{}", target.to_string_lossy(), LAUNCH_AGENT)),
+                        ]),
+                    )?;
+                    if result.success {
+                        self.checked(
+                            "launchctl",
+                            &args_os([
+                                OsStr::new("bootout"),
+                                target.as_os_str(),
+                                self.config_path.as_os_str(),
+                            ]),
+                        )?;
+                    }
+                    fs::remove_file(&self.config_path)?;
+                }
+            }
+            Ok(())
+        }
+
+        pub fn status(&mut self) -> io::Result<String> {
+            if !self.config_path.exists() {
+                return Ok("No startup watcher is registered.".to_owned());
+            }
+            let active = match self.platform {
+                Platform::Linux => {
+                    self.runner
+                        .run("systemctl", &args(["--user", "is-active", SYSTEMD_UNIT]))?
+                        .success
+                }
+                Platform::MacOs => {
+                    let target = self.gui_target()?;
+                    self.runner
+                        .run(
+                            "launchctl",
+                            &args_os([
+                                OsStr::new("print"),
+                                OsStr::new(&format!(
+                                    "{}/{}",
+                                    target.to_string_lossy(),
+                                    LAUNCH_AGENT
+                                )),
+                            ]),
+                        )?
+                        .success
+                }
+            };
+            Ok(if active {
+                "Startup watcher is registered and running.".to_owned()
+            } else {
+                "Startup watcher is registered but stopped.".to_owned()
+            })
+        }
+
+        pub fn uninstall(&mut self, executable: &Path) -> io::Result<()> {
+            self.deregister()?;
+            match fs::remove_file(executable) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            }
+        }
+
+        fn checked(&mut self, program: &str, args: &[OsString]) -> io::Result<()> {
+            let result = self.runner.run(program, args)?;
+            if result.success {
+                Ok(())
+            } else {
+                Err(io::Error::other(format!(
+                    "{program} failed: {}",
+                    if result.stderr.is_empty() {
+                        result.stdout
+                    } else {
+                        result.stderr
+                    }
+                )))
+            }
+        }
+
+        fn gui_target(&mut self) -> io::Result<OsString> {
+            let result = self.runner.run("id", &[OsString::from("-u")])?;
+            if !result.success || result.stdout.is_empty() {
+                return Err(io::Error::other("could not determine the macOS user id"));
+            }
+            Ok(OsString::from(format!("gui/{}", result.stdout)))
+        }
+    }
+
+    pub fn default_manager() -> io::Result<StartupManager<ProcessRunner>> {
+        let home = env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| io::Error::other("HOME is not set"))?;
+        let executable = env::current_exe()?;
+        #[cfg(target_os = "linux")]
+        let (platform, config) = (
+            Platform::Linux,
+            home.join(".config/systemd/user").join(SYSTEMD_UNIT),
+        );
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let (platform, config) = (
+            Platform::MacOs,
+            home.join("Library/LaunchAgents")
+                .join(format!("{LAUNCH_AGENT}.plist")),
+        );
+        #[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+        let (platform, config) = (
+            Platform::MacOs,
+            home.join("Library/LaunchAgents")
+                .join(format!("{LAUNCH_AGENT}.plist")),
+        );
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "startup registration supports Linux and macOS only",
+        ));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Ok(StartupManager::new(
+            platform,
+            config,
+            executable,
+            ProcessRunner,
+        ))
+    }
+
+    pub fn systemd_unit(executable: &Path, assignments: &[DisplayAssignment]) -> String {
+        format!(
+            "[Unit]\nDescription=Switch external monitor inputs when the Logitech Bolt receiver attaches\n\n[Service]\nExecStart={} watch {}\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=default.target\n",
+            systemd_quote(&executable.to_string_lossy()),
+            assignment_cli_map(assignments)
+        )
+    }
+
+    pub fn launch_agent(executable: &Path, assignments: &[DisplayAssignment]) -> String {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key><string>{LAUNCH_AGENT}</string>\n  <key>ProgramArguments</key><array><string>{}</string><string>watch</string><string>{}</string></array>\n  <key>RunAtLoad</key><true/>\n  <key>KeepAlive</key><true/>\n</dict>\n</plist>\n",
+            xml_escape(&executable.to_string_lossy()),
+            assignment_cli_map(assignments)
+        )
+    }
+
+    fn systemd_quote(value: &str) -> String {
+        format!(
+            "\"{}\"",
+            value
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('%', "%%")
+        )
+    }
+
+    fn xml_escape(value: &str) -> String {
+        value
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    }
+
+    fn args<const N: usize>(values: [&str; N]) -> Vec<OsString> {
+        values.into_iter().map(OsString::from).collect()
+    }
+
+    fn args_os<const N: usize>(values: [&OsStr; N]) -> Vec<OsString> {
+        values.into_iter().map(OsStr::to_os_string).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        cell::RefCell,
+        fs,
+        path::PathBuf,
+        rc::Rc,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    static TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn test_dir(name: &str) -> PathBuf {
+        let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let path =
+            env::temp_dir().join(format!("monitor-switch-test-{}-{name}-{id}", process::id()));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn parses_only_supported_input_names() {
+        assert_eq!(InputSource::parse("USB-C").unwrap().code, 0x1b);
+        assert_eq!(InputSource::parse("hdmi1").unwrap().code, 0x11);
+        assert_eq!(InputSource::parse("HDMI2").unwrap().code, 0x12);
+        assert!(InputSource::parse("0x11").is_err());
+        assert!(InputSource::parse("displayport").is_err());
+        assert_eq!(
+            assignment_cli_map(&parse_assignments("2=hdmi1,1=usb-c").unwrap()),
+            "2=hdmi1,1=usb-c"
+        );
+        assert_eq!(
+            assignment_cli_map(&parse_assignments("all=usb-c").unwrap()),
+            "all=usb-c"
+        );
+        assert!(parse_assignments("usb-c").is_err());
+        assert!(parse_assignments("1=hdmi1,1=usb-c").is_err());
+        assert!(parse_assignments("0=hdmi1").is_err());
+        assert!(parse_assignments("1=hdmi1,all=usb-c").is_err());
+        assert!(parse_assignments("all=usb-c,1=hdmi1").is_err());
+    }
+
+    #[test]
+    fn display_selection_accepts_subsets_and_rejects_invalid_numbers() {
+        assert_eq!(parse_display_selection("2", 2).unwrap(), [2]);
+        assert_eq!(parse_display_selection("2,1", 2).unwrap(), [2, 1]);
+        assert_eq!(parse_display_selection("a", 2).unwrap(), [1, 2]);
+        assert!(parse_display_selection("0", 2).is_err());
+        assert!(parse_display_selection("3", 2).is_err());
+        assert!(parse_display_selection("1,1", 2).is_err());
+    }
+
+    #[derive(Default)]
+    struct MockDisplayWriter {
+        writes: Vec<(String, u8, u8)>,
+    }
+
+    #[test]
+    fn mock_switch_sends_only_vcp_input_to_connected_external_displays() {
+        let targets = [
+            DisplayTarget {
+                id: "external-1".to_owned(),
+                index: 1,
+                external: true,
+                connected: true,
+            },
+            DisplayTarget {
+                id: "external-disconnected".to_owned(),
+                index: 3,
+                external: true,
+                connected: false,
+            },
+            DisplayTarget {
+                id: "internal-panel".to_owned(),
+                index: 0,
+                external: false,
+                connected: true,
+            },
+            DisplayTarget {
+                id: "external-2".to_owned(),
+                index: 2,
+                external: true,
+                connected: true,
+            },
+        ];
+        let mut mock = MockDisplayWriter::default();
+        let sent = send_input_to_targets(
+            &targets,
+            &[DisplayAssignment {
+                display_index: None,
+                source: InputSource::OPTIONS[1],
+            }],
+            |id, feature, value| {
+                mock.writes.push((id.clone(), feature, value));
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(sent, 2);
+        assert_eq!(
+            mock.writes,
+            vec![
+                ("external-1".to_owned(), 0x60, 0x11),
+                ("external-2".to_owned(), 0x60, 0x11)
+            ]
+        );
+    }
+
+    #[test]
+    fn mock_switch_reports_empty_targets_and_partial_failures() {
+        let empty: [DisplayTarget<&str>; 0] = [];
+        assert_eq!(
+            send_input_to_targets(
+                &empty,
+                &[DisplayAssignment {
+                    display_index: None,
+                    source: InputSource::OPTIONS[0],
+                }],
+                |_, _, _| Ok(()),
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::NotFound
+        );
+        let targets = [
+            DisplayTarget {
+                id: "ok",
+                index: 1,
+                external: true,
+                connected: true,
+            },
+            DisplayTarget {
+                id: "failed",
+                index: 2,
+                external: true,
+                connected: true,
+            },
+        ];
+        let error = send_input_to_targets(
+            &targets,
+            &[DisplayAssignment {
+                display_index: None,
+                source: InputSource::OPTIONS[2],
+            }],
+            |id, _, _| {
+                if *id == "failed" {
+                    Err(io::Error::other("mock DDC failure"))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("sent to 1 of 2"));
+        assert!(error.to_string().contains("mock DDC failure"));
+    }
+
+    #[test]
+    fn mock_switch_maps_a_distinct_input_to_each_monitor_and_refuses_count_mismatch() {
+        let targets = [
+            DisplayTarget {
+                id: "Dell left",
+                index: 1,
+                external: true,
+                connected: true,
+            },
+            DisplayTarget {
+                id: "built-in panel",
+                index: 0,
+                external: false,
+                connected: true,
+            },
+            DisplayTarget {
+                id: "Dell right",
+                index: 2,
+                external: true,
+                connected: true,
+            },
+        ];
+        let mut writes = Vec::new();
+        assert_eq!(
+            send_input_to_targets(
+                &targets,
+                &[
+                    DisplayAssignment {
+                        display_index: Some(1),
+                        source: InputSource::OPTIONS[0],
+                    },
+                    DisplayAssignment {
+                        display_index: Some(2),
+                        source: InputSource::OPTIONS[2],
+                    },
+                ],
+                |id, feature, value| {
+                    writes.push((*id, feature, value));
+                    Ok(())
+                },
+            )
+            .unwrap(),
+            2
+        );
+        assert_eq!(
+            writes,
+            [("Dell left", 0x60, 0x1b), ("Dell right", 0x60, 0x12)]
+        );
+
+        writes.clear();
+        let error = send_input_to_targets(
+            &targets,
+            &[DisplayAssignment {
+                display_index: Some(3),
+                source: InputSource::OPTIONS[1],
+            }],
+            |id, feature, value| {
+                writes.push((*id, feature, value));
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("display 3 is not connected"));
+        assert!(
+            writes.is_empty(),
+            "validate the whole mapping before any write"
+        );
+    }
+
+    #[test]
+    fn mock_switch_changes_only_the_selected_display() {
+        let targets = [
+            DisplayTarget {
+                id: "Dell left",
+                index: 1,
+                external: true,
+                connected: true,
+            },
+            DisplayTarget {
+                id: "Dell right",
+                index: 2,
+                external: true,
+                connected: true,
+            },
+        ];
+        let mut writes = Vec::new();
+        assert_eq!(
+            send_input_to_targets(
+                &targets,
+                &[DisplayAssignment {
+                    display_index: Some(2),
+                    source: InputSource::OPTIONS[1],
+                }],
+                |id, feature, value| {
+                    writes.push((*id, feature, value));
+                    Ok(())
+                },
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(writes, [("Dell right", 0x60, 0x11)]);
+    }
+
+    #[test]
+    fn bolt_event_filter_matches_only_receiver_attach() {
+        let bolt_add = b"ACTION=add\0SUBSYSTEM=usb\0DEVTYPE=usb_device\0PRODUCT=46d/c548/1200\0";
+        let bolt_remove =
+            b"ACTION=remove\0SUBSYSTEM=usb\0DEVTYPE=usb_device\0PRODUCT=46d/c548/1200\0";
+        let other_device =
+            b"ACTION=add\0SUBSYSTEM=usb\0DEVTYPE=usb_device\0PRODUCT=46d/08e5/1200\0";
+        let usb_interface =
+            b"ACTION=add\0SUBSYSTEM=usb\0DEVTYPE=usb_interface\0PRODUCT=46d/c548/1200\0";
+        assert!(is_bolt_add_event(bolt_add));
+        assert!(!is_bolt_add_event(bolt_remove));
+        assert!(!is_bolt_add_event(other_device));
+        assert!(!is_bolt_add_event(usb_interface));
+    }
+
+    #[derive(Default)]
+    struct MockActions {
+        calls: Vec<String>,
+    }
+
+    impl MenuActions for MockActions {
+        fn displays(&mut self) -> io::Result<Vec<String>> {
+            Ok(vec![
+                "Dell S2725QC (mock display 1)".to_owned(),
+                "Dell S2725QC (mock display 2)".to_owned(),
+            ])
+        }
+        fn switch(&mut self, assignments: &[DisplayAssignment]) -> io::Result<String> {
+            self.calls
+                .push(format!("switch:{}", assignment_cli_map(assignments)));
+            Ok("mock switch complete".to_owned())
+        }
+        fn watch(
+            &mut self,
+            assignments: &[DisplayAssignment],
+            dry_run: bool,
+        ) -> io::Result<String> {
+            self.calls.push(format!(
+                "watch:{}:dry={dry_run}",
+                assignment_cli_map(assignments)
+            ));
+            Ok("mock watcher stopped".to_owned())
+        }
+        fn register(&mut self, assignments: &[DisplayAssignment]) -> io::Result<String> {
+            self.calls
+                .push(format!("register:{}", assignment_cli_map(assignments)));
+            Ok("mock startup registered".to_owned())
+        }
+        fn stop(&mut self) -> io::Result<String> {
+            self.calls.push("stop".to_owned());
+            Ok("mock watcher stopped".to_owned())
+        }
+        fn deregister(&mut self) -> io::Result<String> {
+            self.calls.push("deregister".to_owned());
+            Ok("mock startup removed".to_owned())
+        }
+        fn status(&mut self) -> io::Result<String> {
+            self.calls.push("status".to_owned());
+            Ok("mock status".to_owned())
+        }
+        fn uninstall(&mut self) -> io::Result<String> {
+            self.calls.push("uninstall".to_owned());
+            Ok("mock files removed".to_owned())
+        }
+    }
+
+    #[test]
+    fn interactive_menu_selects_target_trigger_and_input() {
+        let mut actions = MockActions::default();
+        let mut input = io::Cursor::new("1\n1,2\n2\n3\n2\n1\n2\n1\n3\n1\n1,2\n1\n1\nq\n");
+        let mut output = Vec::new();
+        run_menu(&mut input, &mut output, &mut actions).unwrap();
+        assert_eq!(
+            actions.calls,
+            [
+                "switch:1=hdmi1,2=hdmi2",
+                "watch:2=usb-c:dry=false",
+                "register:1=usb-c,2=usb-c"
+            ]
+        );
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("Logitech Bolt receiver (USB ID 046d:c548)"));
+        assert!(output.contains("Connected external displays:"));
+        assert!(output.contains("USB-C"));
+        assert!(output.contains("HDMI 1"));
+        assert!(output.contains("HDMI 2"));
+        assert!(output.contains("Dell S2725QC (mock display 2)"));
+    }
+
+    #[test]
+    fn interactive_menu_confirms_uninstall_and_exposes_stop_deregister_status() {
+        let mut actions = MockActions::default();
+        let mut input = io::Cursor::new("4\n5\n6\n7\nno\n7\nyes\n");
+        let mut output = Vec::new();
+        run_menu(&mut input, &mut output, &mut actions).unwrap();
+        assert_eq!(actions.calls, ["stop", "deregister", "status", "uninstall"]);
+        assert!(String::from_utf8(output)
+            .unwrap()
+            .contains("Uninstall cancelled."));
+    }
+
+    #[derive(Default)]
+    struct MockRunner {
+        calls: Rc<RefCell<Vec<(String, Vec<String>)>>>,
+        succeeds: bool,
+    }
+
+    impl startup::CommandRunner for MockRunner {
+        fn run(
+            &mut self,
+            program: &str,
+            args: &[std::ffi::OsString],
+        ) -> io::Result<startup::CommandResult> {
+            self.calls.borrow_mut().push((
+                program.to_owned(),
+                args.iter()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect(),
+            ));
+            Ok(startup::CommandResult {
+                success: self.succeeds,
+                stdout: if self.succeeds {
+                    "active".to_owned()
+                } else {
+                    String::new()
+                },
+                stderr: if self.succeeds {
+                    String::new()
+                } else {
+                    "mock failure".to_owned()
+                },
+            })
+        }
+    }
+
+    #[test]
+    fn startup_register_stop_deregister_and_uninstall_are_clean_with_mock_commands() {
+        let root = test_dir("lifecycle");
+        let config = root.join("systemd/monitor-switch.service");
+        let executable = root.join("bin/monitor-switch");
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs::write(&executable, "mock executable").unwrap();
+        let command_calls = Rc::new(RefCell::new(Vec::new()));
+        let runner = MockRunner {
+            calls: command_calls.clone(),
+            succeeds: true,
+        };
+        let mut manager = startup::StartupManager::new(
+            startup::Platform::Linux,
+            config.clone(),
+            executable.clone(),
+            runner,
+        );
+
+        manager
+            .register(&[
+                DisplayAssignment {
+                    display_index: Some(1),
+                    source: InputSource::OPTIONS[0],
+                },
+                DisplayAssignment {
+                    display_index: Some(2),
+                    source: InputSource::OPTIONS[1],
+                },
+            ])
+            .unwrap();
+        let unit = fs::read_to_string(&config).unwrap();
+        assert!(unit.contains("ExecStart=\""));
+        assert!(unit.contains("watch 1=usb-c,2=hdmi1"));
+        assert!(unit.contains("Restart=on-failure"));
+        assert!(manager.status().unwrap().contains("registered and running"));
+        manager.stop().unwrap();
+        assert!(config.exists(), "stop must keep login registration");
+        manager.deregister().unwrap();
+        assert!(!config.exists(), "deregister must remove the startup file");
+
+        // Re-register, then exercise the same cleanup used by explicit uninstall.
+        manager
+            .register(&[
+                DisplayAssignment {
+                    display_index: Some(1),
+                    source: InputSource::OPTIONS[1],
+                },
+                DisplayAssignment {
+                    display_index: Some(2),
+                    source: InputSource::OPTIONS[2],
+                },
+            ])
+            .unwrap();
+        manager.uninstall(&executable).unwrap();
+        assert!(!config.exists());
+        assert!(!executable.exists());
+
+        let calls = command_calls.borrow();
+        assert!(calls.iter().any(|(program, args)| {
+            program == "systemctl"
+                && args.iter().map(String::as_str).collect::<Vec<_>>()
+                    == ["--user", "enable", "--now", "monitor-switch.service"]
+        }));
+        assert!(calls.iter().any(|(program, args)| {
+            program == "systemctl"
+                && args.iter().map(String::as_str).collect::<Vec<_>>()
+                    == ["--user", "stop", "monitor-switch.service"]
+        }));
+        assert!(calls.iter().any(|(program, args)| {
+            program == "systemctl"
+                && args.iter().map(String::as_str).collect::<Vec<_>>()
+                    == ["--user", "disable", "--now", "monitor-switch.service"]
+        }));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn startup_files_escape_paths_and_include_platform_commands() {
+        let path = PathBuf::from("/tmp/monitor & switch/bin/monitor-switch");
+        let plist = startup::launch_agent(
+            &path,
+            &[
+                DisplayAssignment {
+                    display_index: Some(1),
+                    source: InputSource::OPTIONS[0],
+                },
+                DisplayAssignment {
+                    display_index: Some(2),
+                    source: InputSource::OPTIONS[1],
+                },
+            ],
+        );
+        assert!(plist.contains("/tmp/monitor &amp; switch/bin/monitor-switch"));
+        assert!(plist.contains("<string>watch</string><string>1=usb-c,2=hdmi1</string>"));
+        assert!(plist.contains("<key>RunAtLoad</key><true/>"));
+        let unit = startup::systemd_unit(
+            &PathBuf::from("/tmp/100% \"switch\""),
+            &[DisplayAssignment {
+                display_index: None,
+                source: InputSource::OPTIONS[1],
+            }],
+        );
+        assert!(unit.contains("100%% \\\"switch\\\""));
+        assert!(unit.contains("watch all=hdmi1"));
+    }
+
+    #[test]
+    fn macos_startup_lifecycle_uses_a_mock_launch_agent_runner() {
+        let root = test_dir("launch-agent");
+        let config = root.join("LaunchAgents/com.appunni.monitor-switch.plist");
+        let executable = root.join("bin/monitor-switch");
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs::write(&executable, "mock executable").unwrap();
+        let command_calls = Rc::new(RefCell::new(Vec::new()));
+        let runner = MockRunner {
+            calls: command_calls.clone(),
+            succeeds: true,
+        };
+        let mut manager = startup::StartupManager::new(
+            startup::Platform::MacOs,
+            config.clone(),
+            executable.clone(),
+            runner,
+        );
+        manager
+            .register(&[DisplayAssignment {
+                display_index: Some(2),
+                source: InputSource::OPTIONS[0],
+            }])
+            .unwrap();
+        let plist = fs::read_to_string(&config).unwrap();
+        assert!(plist.contains("<string>watch</string><string>2=usb-c</string>"));
+        assert!(plist.contains("<key>RunAtLoad</key><true/>"));
+        assert!(manager.status().unwrap().contains("registered and running"));
+        manager.stop().unwrap();
+        assert!(
+            config.exists(),
+            "stop must keep the LaunchAgent registration"
+        );
+        manager.deregister().unwrap();
+        assert!(
+            !config.exists(),
+            "deregister must remove the LaunchAgent file"
+        );
+
+        let calls = command_calls.borrow();
+        assert!(calls.iter().any(|(program, args)| {
+            program == "launchctl"
+                && args.first().map(String::as_str) == Some("bootstrap")
+                && args.get(1).map(String::as_str) == Some("gui/active")
+        }));
+        assert!(calls.iter().any(|(program, args)| {
+            program == "launchctl"
+                && args.first().map(String::as_str) == Some("bootout")
+                && args.get(1).map(String::as_str) == Some("gui/active")
+        }));
+        fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[cfg(target_os = "linux")]
 mod platform {
     use super::*;
     use std::{
-        collections::BTreeSet,
+        collections::{BTreeMap, BTreeSet},
         ffi::{c_int, c_ulong, c_void},
         fs::{self, File, OpenOptions},
         os::fd::{AsRawFd, FromRawFd},
@@ -179,7 +1608,10 @@ mod platform {
         fn recv(fd: c_int, buffer: *mut c_void, length: usize, flags: c_int) -> isize;
     }
 
-    pub(super) fn watch_bolt_receiver(input: u8) -> io::Result<usize> {
+    pub(super) fn watch_bolt_receiver(
+        assignments: Vec<DisplayAssignment>,
+        dry_run: bool,
+    ) -> io::Result<usize> {
         // SAFETY: the arguments select a datagram netlink socket; a successful result is an owned fd.
         let descriptor = unsafe {
             socket(
@@ -214,7 +1646,7 @@ mod platform {
         println!("watching USB hotplug events for Logitech Bolt receiver 046d:c548");
         let mut last_trigger = None;
         if bolt_receiver_is_present()? {
-            trigger_switch(input);
+            trigger_switch(&assignments, dry_run);
             last_trigger = Some(Instant::now());
         }
 
@@ -236,14 +1668,14 @@ mod platform {
                 }
                 return Err(error);
             }
-            if !is_bolt_add_event(&event[..received as usize]) {
+            if !super::is_bolt_add_event(&event[..received as usize]) {
                 continue;
             }
             if last_trigger.is_some_and(|last: Instant| last.elapsed() < Duration::from_secs(2)) {
                 continue;
             }
 
-            trigger_switch(input);
+            trigger_switch(&assignments, dry_run);
             last_trigger = Some(Instant::now());
         }
     }
@@ -265,52 +1697,33 @@ mod platform {
         Ok(false)
     }
 
-    fn is_bolt_add_event(event: &[u8]) -> bool {
-        let fields = event
-            .split(|byte| *byte == 0)
-            .filter_map(|field| std::str::from_utf8(field).ok());
-        let mut action_add = false;
-        let mut subsystem_usb = false;
-        let mut device_type = false;
-        let mut product_match = false;
-        for field in fields {
-            action_add |= field == "ACTION=add";
-            subsystem_usb |= field == "SUBSYSTEM=usb";
-            device_type |= field == "DEVTYPE=usb_device";
-            if let Some(product) = field.strip_prefix("PRODUCT=") {
-                let mut ids = product.split('/');
-                product_match = ids.next().is_some_and(|id| id.eq_ignore_ascii_case("46d"))
-                    && ids.next().is_some_and(|id| id.eq_ignore_ascii_case("c548"));
-            }
-        }
-        action_add && subsystem_usb && device_type && product_match
-    }
-
-    fn trigger_switch(input: u8) {
+    fn trigger_switch(assignments: &[DisplayAssignment], dry_run: bool) {
         thread::sleep(Duration::from_millis(600));
-        match switch_all(input) {
+        if dry_run {
+            println!("dry-run: Bolt receiver attach detected; no monitor command sent");
+            return;
+        }
+        match switch_all(assignments) {
             Ok(count) => println!(
-                "receiver attach: sent input value 0x{input:02x} to {count} display endpoint(s)"
+                "receiver attach: applied the configured per-display input mapping to {count} endpoint(s)"
             ),
             Err(error) => eprintln!("receiver attach: {error}"),
         }
     }
 
-    pub(super) fn switch_all(input: u8) -> io::Result<usize> {
-        let buses = external_display_bus_numbers()?;
-        if buses.is_empty() {
+    pub(super) fn switch_all(assignments: &[DisplayAssignment]) -> io::Result<usize> {
+        let adapters = external_display_adapters()?;
+        if adapters.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "no connected external DRM display with an exposed DDC adapter was found",
             ));
         }
 
-        let mut found = 0usize;
-        let mut sent = 0usize;
-        let mut failures = Vec::new();
         let mut permission_failures = 0usize;
+        let mut targets = Vec::new();
 
-        for bus in buses {
+        for (index, (bus, _connectors)) in adapters.into_iter().enumerate() {
             let path = PathBuf::from(format!("/dev/i2c-{bus}"));
             let file = match OpenOptions::new().read(true).write(true).open(&path) {
                 Ok(file) => file,
@@ -323,21 +1736,17 @@ mod platform {
             };
 
             match read_monitor_edid(&file) {
-                Ok(Some(_)) => found += 1,
+                Ok(Some(_)) => targets.push(DisplayTarget {
+                    id: (path, file),
+                    index: index + 1,
+                    external: true,
+                    connected: true,
+                }),
                 Ok(None) | Err(_) => continue,
-            }
-
-            match write_input_source(&file, input) {
-                Ok(()) => {
-                    sent += 1;
-                    println!("sent input value 0x{input:02x} via {}", path.display());
-                    thread::sleep(Duration::from_millis(40));
-                }
-                Err(error) => failures.push(format!("{}: {error}", path.display())),
             }
         }
 
-        if found == 0 {
+        if targets.is_empty() {
             let detail = if permission_failures > 0 {
                 "No accessible external display EDID was found. Check the i2c-dev module and /dev/i2c-* permissions."
             } else {
@@ -345,19 +1754,17 @@ mod platform {
             };
             return Err(io::Error::new(io::ErrorKind::NotFound, detail));
         }
-        if !failures.is_empty() {
-            return Err(io::Error::other(format!(
-                "sent to {sent} of {found} detected display endpoint(s); {} write(s) failed: {}",
-                failures.len(),
-                failures.join("; ")
-            )));
-        }
-
-        Ok(sent)
+        send_input_to_targets(&targets, assignments, |(path, file), feature, value| {
+            write_input_source(file, feature, value)
+                .map_err(|error| io::Error::other(format!("{}: {error}", path.display())))?;
+            println!("sent input value 0x{value:02x} via {}", path.display());
+            thread::sleep(Duration::from_millis(40));
+            Ok(())
+        })
     }
 
-    fn external_display_bus_numbers() -> io::Result<Vec<u32>> {
-        let mut buses = BTreeSet::new();
+    fn external_display_adapters() -> io::Result<Vec<(u32, Vec<String>)>> {
+        let mut buses: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
         for entry in fs::read_dir("/sys/class/drm")? {
             let entry = entry?;
             let name = entry.file_name();
@@ -392,9 +1799,81 @@ mod platform {
             else {
                 continue;
             };
-            buses.insert(number);
+            buses
+                .entry(number)
+                .or_default()
+                .insert(connector.to_owned());
         }
-        Ok(buses.into_iter().collect())
+        Ok(buses
+            .into_iter()
+            .map(|(bus, connectors)| (bus, connectors.into_iter().collect()))
+            .collect())
+    }
+
+    pub(super) fn display_labels() -> io::Result<Vec<String>> {
+        let mut labels = Vec::new();
+        for (bus, connectors) in external_display_adapters()? {
+            let path = PathBuf::from(format!("/dev/i2c-{bus}"));
+            let label = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .ok()
+                .and_then(|file| read_monitor_edid(&file).ok().flatten())
+                .and_then(|edid| edid_display_name(&edid));
+            let connector_label = connectors.join(", ");
+            labels.push(match label {
+                Some(name) => format!("{name} ({connector_label}, DDC i2c-{bus})"),
+                None => format!("External display ({connector_label}, DDC i2c-{bus})"),
+            });
+        }
+        Ok(labels)
+    }
+
+    fn edid_display_name(edid: &[u8; EDID_LENGTH]) -> Option<String> {
+        let mut name = None;
+        for descriptor in [54usize, 72, 90, 108] {
+            if edid[descriptor..descriptor + 5] == [0, 0, 0, 0xfc, 0] {
+                let candidate = edid[descriptor + 5..descriptor + 18]
+                    .iter()
+                    .copied()
+                    .take_while(|byte| *byte != 0 && *byte != b'\n')
+                    .filter(|byte| byte.is_ascii_graphic() || *byte == b' ')
+                    .map(char::from)
+                    .collect::<String>()
+                    .trim()
+                    .to_owned();
+                if !candidate.is_empty() {
+                    name = Some(candidate);
+                    break;
+                }
+            }
+        }
+        let name = name?;
+        let serial = u32::from_le_bytes(edid[12..16].try_into().ok()?);
+        if serial == 0 {
+            Some(name)
+        } else {
+            Some(format!("{name}, S/N {serial}"))
+        }
+    }
+
+    #[cfg(test)]
+    mod platform_tests {
+        use super::*;
+
+        #[test]
+        fn edid_label_includes_model_and_nonzero_serial() {
+            let mut edid = [0; EDID_LENGTH];
+            edid[12..16].copy_from_slice(&12345u32.to_le_bytes());
+            edid[54..59].copy_from_slice(&[0, 0, 0, 0xfc, 0]);
+            edid[59..72].copy_from_slice(b"DELL S2725QC\n");
+
+            assert_eq!(
+                edid_display_name(&edid).as_deref(),
+                Some("DELL S2725QC, S/N 12345")
+            );
+        }
     }
 
     fn is_external_connector(name: &str) -> bool {
@@ -446,8 +1925,8 @@ mod platform {
         Ok(Some(edid))
     }
 
-    fn write_input_source(file: &File, input: u8) -> io::Result<()> {
-        let mut packet = [0x51, 0x84, 0x03, INPUT_SOURCE_VCP, 0x00, input, 0x00];
+    fn write_input_source(file: &File, feature: u8, input: u8) -> io::Result<()> {
+        let mut packet = [0x51, 0x84, 0x03, feature, 0x00, input, 0x00];
         packet[6] = packet.iter().fold(0x6e, |checksum, byte| checksum ^ byte);
 
         let mut messages = [I2cMessage {
@@ -629,10 +2108,14 @@ mod platform {
     }
 
     struct WatchContext {
-        input: u8,
+        assignments: Vec<DisplayAssignment>,
+        dry_run: bool,
     }
 
-    pub(super) fn watch_bolt_receiver(input: u8) -> io::Result<usize> {
+    pub(super) fn watch_bolt_receiver(
+        assignments: Vec<DisplayAssignment>,
+        dry_run: bool,
+    ) -> io::Result<usize> {
         // SAFETY: master port 0 selects the system's default IOKit master port.
         let port = unsafe { IONotificationPortCreate(0) };
         if port.is_null() {
@@ -685,7 +2168,10 @@ mod platform {
         unsafe { CFRunLoopAddSource(run_loop, source, kCFRunLoopDefaultMode) };
 
         let first_match = CString::new("IOServiceFirstMatch").expect("static notification");
-        let mut context = WatchContext { input };
+        let mut context = WatchContext {
+            assignments,
+            dry_run,
+        };
         let mut iterator = 0;
         // SAFETY: the notification port and context stay live for the run loop; IOKit consumes matching.
         let result = unsafe {
@@ -761,17 +2247,68 @@ mod platform {
         }
         if matched {
             thread::sleep(Duration::from_millis(600));
-            match switch_all(context.input) {
+            if context.dry_run {
+                println!("dry-run: Bolt receiver attach detected; no monitor command sent");
+                return;
+            }
+            match switch_all(&context.assignments) {
                 Ok(count) => println!(
-                    "receiver attach: sent input value 0x{:02x} to {count} display endpoint(s)",
-                    context.input
+                    "receiver attach: applied the configured per-display input mapping to {count} endpoint(s)"
                 ),
                 Err(error) => eprintln!("receiver attach: {error}"),
             }
         }
     }
 
-    pub(super) fn switch_all(input: u8) -> io::Result<usize> {
+    pub(super) fn display_labels() -> io::Result<Vec<String>> {
+        let service_name = CString::new("DCPAVServiceProxy").expect("static name");
+        // SAFETY: IOKit accepts a NUL-terminated service class name and returns an owned matching dictionary.
+        let matching = unsafe { IOServiceMatching(service_name.as_ptr()) };
+        if matching.is_null() {
+            return Err(io::Error::other(
+                "IOKit could not create a display-service query",
+            ));
+        }
+        let mut raw_iterator = 0;
+        // SAFETY: matching is an owned IOKit dictionary and the output pointer is writable.
+        let result = unsafe { IOServiceGetMatchingServices(0, matching, &mut raw_iterator) };
+        if result != 0 {
+            return Err(io::Error::other(format!(
+                "IOKit display enumeration failed with code {result}"
+            )));
+        }
+        let iterator = IoOwned(raw_iterator);
+        let key_name = CString::new("Location").expect("static key");
+        // SAFETY: a NUL-terminated UTF-8 string is passed to Core Foundation.
+        let raw_key =
+            unsafe { CFStringCreateWithCString(ptr::null(), key_name.as_ptr(), UTF8_ENCODING) };
+        if raw_key.is_null() {
+            return Err(io::Error::other("could not create the IOKit property key"));
+        }
+        let key = CfOwned(raw_key);
+        let mut labels = Vec::new();
+        loop {
+            // SAFETY: iterator is live; a zero result means enumeration is complete.
+            let entry = unsafe { IOIteratorNext(iterator.0) };
+            if entry == 0 {
+                break;
+            }
+            let entry = IoOwned(entry);
+            // SAFETY: entry and key are live; a non-null property is +1 retained.
+            let location =
+                unsafe { IORegistryEntryCreateCFProperty(entry.0, key.0, ptr::null(), 0) };
+            if location.is_null() {
+                continue;
+            }
+            let location = CfOwned(location);
+            if is_external_location(&location) {
+                labels.push(format!("External Apple DDC endpoint {}", labels.len() + 1));
+            }
+        }
+        Ok(labels)
+    }
+
+    pub(super) fn switch_all(assignments: &[DisplayAssignment]) -> io::Result<usize> {
         let (library, create, write) = load_ioav_api()?;
 
         let service_name = CString::new("DCPAVServiceProxy").expect("static name");
@@ -802,9 +2339,8 @@ mod platform {
         }
         let key = CfOwned(key);
 
-        let mut endpoints = 0usize;
-        let mut sent = 0usize;
-        let mut failures = Vec::new();
+        let mut targets = Vec::new();
+        let mut external_index = 0usize;
 
         loop {
             // SAFETY: iterator is a live IOKit iterator; a zero result means enumeration is complete.
@@ -824,49 +2360,55 @@ mod platform {
             if !is_external_location(&location) {
                 continue;
             }
+            external_index += 1;
 
-            endpoints += 1;
+            targets.push(DisplayTarget {
+                id: entry,
+                index: external_index,
+                external: true,
+                connected: true,
+            });
+        }
+
+        let result = send_input_to_targets(&targets, assignments, |entry, feature, value| {
             // SAFETY: the function pointer was resolved from a loaded Apple framework, and entry is live.
             let service = unsafe { create(ptr::null(), entry.0) };
             if service.is_null() {
-                failures.push("could not open an external display DDC service".to_owned());
-                continue;
+                return Err(io::Error::other(
+                    "could not open an external display DDC service",
+                ));
             }
             let service = CfOwned(service);
-            let mut packet = [0x84, 0x03, INPUT_SOURCE_VCP, 0x00, input, 0x00];
+            let mut packet = [0x84, 0x03, feature, 0x00, value, 0x00];
             packet[5] = packet.iter().fold(0x6e ^ 0x51, |sum, byte| sum ^ byte);
 
             // SAFETY: service is live; packet is an initialized buffer valid for its stated length.
             let result =
                 unsafe { write(service.0, 0x37, 0x51, packet.as_ptr(), packet.len() as u32) };
-            if result == 0 {
-                sent += 1;
-                println!("sent input value 0x{input:02x} to an external display");
-                thread::sleep(Duration::from_millis(40));
-            } else {
-                failures.push(format!("display DDC write returned code {result}"));
+            if result != 0 {
+                return Err(io::Error::other(format!(
+                    "display DDC write returned code {result}"
+                )));
             }
-        }
+            println!("sent input value 0x{value:02x} to an external display");
+            thread::sleep(Duration::from_millis(40));
+            Ok(())
+        });
 
+        drop(targets);
         drop(key);
         drop(iterator);
         drop(library);
-
-        if endpoints == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "no external Apple Silicon DDC services were found; check the display connection and DDC/CI setting",
-            ));
-        }
-        if !failures.is_empty() {
-            return Err(io::Error::other(format!(
-                "sent to {sent} of {endpoints} external DDC endpoint(s); {} write(s) failed: {}",
-                failures.len(),
-                failures.join("; ")
-            )));
-        }
-
-        Ok(sent)
+        result.map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "no external Apple Silicon DDC services were found; check the display connection and DDC/CI setting",
+                )
+            } else {
+                error
+            }
+        })
     }
 
     fn load_ioav_api() -> io::Result<(DynamicLibrary, IoAvCreateFn, IoAvWriteFn)> {
