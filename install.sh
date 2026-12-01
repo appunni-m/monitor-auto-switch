@@ -31,8 +31,10 @@ RELEASE_URL=https://github.com/appunni-m/monitor-auto-switch/releases/latest/dow
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-curl -fsSL --retry 3 "$RELEASE_URL/$ASSET" -o "$TMP_DIR/monitor-switch"
-curl -fsSL --retry 3 "$RELEASE_URL/$ASSET.sha256" -o "$TMP_DIR/monitor-switch.sha256"
+curl -fsSL --retry 3 --connect-timeout 15 --max-time 180 --progress-bar \
+    "$RELEASE_URL/$ASSET" -o "$TMP_DIR/monitor-switch"
+curl -fsSL --retry 3 --connect-timeout 15 --max-time 180 --progress-bar \
+    "$RELEASE_URL/$ASSET.sha256" -o "$TMP_DIR/monitor-switch.sha256"
 EXPECTED=$(awk 'NR == 1 {print $1}' "$TMP_DIR/monitor-switch.sha256")
 case "$OS" in
     Linux) ACTUAL=$(sha256sum "$TMP_DIR/monitor-switch" | awk '{print $1}') ;;
