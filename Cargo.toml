@@ -1,0 +1,13 @@
+[package]
+name = "monitor-switch"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+description = "Switch external monitor inputs over DDC/CI on Linux and Apple Silicon macOS"
+license = "MIT"
+repository = "https://github.com/appunni-m/monitor-auto-switch"
+readme = "README.md"
+
+[[bin]]
+name = "monitor-switch"
+path = "src/main.rs"
